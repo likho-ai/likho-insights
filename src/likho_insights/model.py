@@ -1,10 +1,13 @@
-"""The language model behind one interface: Anthropic's Claude today, a local model another day,
-a fake in tests. Nothing here decides *whether* text may leave; that is the key's presence
-(settings) and the company's yes."""
+"""The language model behind one interface: Anthropic's Claude, a local model (Ollama or any
+OpenAI-compatible server), a fake in tests. Nothing here decides *whether* text may leave; that is
+the settings (a key, a URL) and the company's yes."""
 
+import asyncio
 import json
 import logging
 import re
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -77,6 +80,64 @@ class AnthropicModel:
             input_tokens=int(response.usage.input_tokens),
             output_tokens=int(response.usage.output_tokens),
         )
+
+
+class LocalModel:
+    """A model served on this machine (or this network) through the OpenAI-compatible chat API:
+    Ollama, LM Studio, llama.cpp's server and vLLM all speak it. No text leaves for the cloud
+    unless the URL points there."""
+
+    def __init__(self, base_url: str, model: str, timeout_seconds: float, api_key: str = "") -> None:
+        self._url = base_url.rstrip("/") + "/chat/completions"
+        self._model = model
+        self._timeout = timeout_seconds
+        self._api_key = api_key
+
+    @property
+    def name(self) -> str:
+        return f"local/{self._model}"
+
+    async def ask(self, system: str, user: str, max_output_tokens: int) -> Answer:
+        body = {
+            "model": self._model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "max_tokens": max_output_tokens,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "stream": False,
+        }
+        reply = await asyncio.to_thread(self._post, body)
+        try:
+            text = str(reply["choices"][0]["message"]["content"] or "")
+        except (KeyError, IndexError, TypeError) as error:
+            raise ModelError("bad_answer", "The local model's answer had no message", retryable=False) from error
+        usage = reply.get("usage") or {}
+        return Answer(
+            data=parse_json(text),
+            input_tokens=int(usage.get("prompt_tokens") or 0),
+            output_tokens=int(usage.get("completion_tokens") or 0),
+        )
+
+    def _post(self, body: dict[str, Any]) -> dict[str, Any]:
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        request = urllib.request.Request(self._url, data=json.dumps(body).encode(), headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                reply = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")[:300]
+            raise ModelError(
+                "model_error", f"The local model answered {error.code}: {detail}", retryable=error.code >= 500
+            ) from error
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            raise ModelError("model_error", f"The local model could not be reached: {error}", retryable=True) from error
+        except json.JSONDecodeError as error:
+            raise ModelError("bad_answer", "The local model did not answer with JSON", retryable=False) from error
+        if not isinstance(reply, dict):
+            raise ModelError("bad_answer", "The local model's answer had no message", retryable=False)
+        return reply
 
 
 @dataclass

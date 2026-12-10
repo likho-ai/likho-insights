@@ -20,7 +20,7 @@ from likho_insights.form import load_form
 from likho_insights.grpc_server import InsightsServicer
 from likho_insights.health import start_health_server
 from likho_insights.metrics import MetricsInterceptor, shared
-from likho_insights.model import AnthropicModel, Model
+from likho_insights.model import AnthropicModel, LocalModel, Model
 from likho_insights.settings import Settings
 from likho_insights.store import InsightsStore
 from likho_insights.transcripts import TranscriptionGateway, Transcripts
@@ -55,9 +55,16 @@ def configure_logging(level: str) -> None:
 
 
 def make_model(settings: Settings) -> Model | None:
-    """The configured model, or None: without a key nothing is analysed and no text leaves."""
-    if settings.anthropic_api_key:
+    """The configured model, or None: without a key or a local URL nothing is analysed."""
+    provider = settings.model_provider.strip().lower()
+    if provider not in ("", "anthropic", "local"):
+        raise ValueError(f"MODEL_PROVIDER is anthropic, local or empty, not {settings.model_provider!r}")
+    if provider in ("", "anthropic") and settings.anthropic_api_key:
         return AnthropicModel(settings.anthropic_api_key, settings.anthropic_model, settings.model_timeout_seconds)
+    if provider in ("", "local") and settings.local_model_url:
+        return LocalModel(
+            settings.local_model_url, settings.local_model, settings.model_timeout_seconds, settings.local_model_api_key
+        )
     return None
 
 

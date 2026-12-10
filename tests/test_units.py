@@ -1,13 +1,19 @@
 """The form, the prompt and the reading of a model's answer: no database or network needed."""
 
 import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
+from likho_insights.__main__ import make_model
 from likho_insights.analyser import build_prompt, interpret
 from likho_insights.form import Form, load_form
-from likho_insights.model import ModelError, parse_json
+from likho_insights.model import LocalModel, ModelError, parse_json
+from likho_insights.settings import Settings
 from tests.conftest import GOOD_ANSWER, make_transcript
 
 FORM = load_form("config/qa.example.json")
@@ -116,3 +122,90 @@ class TestParseJson:
             with pytest.raises(ModelError) as error:
                 parse_json(text)
             assert error.value.code == "bad_answer" and not error.value.retryable
+
+
+class _FakeServer(BaseHTTPRequestHandler):
+    """An OpenAI-compatible /chat/completions that answers what the test sets on the class."""
+
+    status = 200
+    reply: ClassVar[dict[str, object]] = {}
+    seen: ClassVar[list[dict[str, object]]] = []
+
+    def do_POST(self) -> None:
+        length = int(self.headers["Content-Length"])
+        type(self).seen.append(
+            {"path": self.path, "auth": self.headers.get("Authorization"), "body": json.loads(self.rfile.read(length))}
+        )
+        payload = json.dumps(self.reply).encode()
+        self.send_response(self.status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def local_server() -> Iterator[str]:
+    _FakeServer.status, _FakeServer.reply, _FakeServer.seen = 200, {}, []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeServer)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/v1/"
+    server.shutdown()
+
+
+class TestLocalModel:
+    async def test_asks_for_json_and_reads_the_answer(self, local_server: str) -> None:
+        _FakeServer.reply = {
+            "choices": [{"message": {"content": '```json\n{"summary": "ok"}\n```'}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 30},
+        }
+        model = LocalModel(local_server, "qwen2.5:7b-instruct", 5, api_key="k")
+        answer = await model.ask("system", "user", 500)
+        assert model.name == "local/qwen2.5:7b-instruct"
+        assert answer.data == {"summary": "ok"} and (answer.input_tokens, answer.output_tokens) == (120, 30)
+        seen = _FakeServer.seen[0]
+        assert seen["path"] == "/v1/chat/completions" and seen["auth"] == "Bearer k"
+        body = seen["body"]
+        assert isinstance(body, dict)
+        assert body["max_tokens"] == 500 and body["response_format"] == {"type": "json_object"}
+        assert [m["role"] for m in body["messages"]] == ["system", "user"]
+
+    async def test_a_server_error_is_retryable_a_client_error_is_not(self, local_server: str) -> None:
+        model = LocalModel(local_server, "m", 5)
+        for status, retryable in ((503, True), (400, False)):
+            _FakeServer.status = status
+            with pytest.raises(ModelError) as error:
+                await model.ask("s", "u", 10)
+            assert error.value.code == "model_error" and error.value.retryable is retryable
+
+    async def test_no_server_is_retryable(self) -> None:
+        with pytest.raises(ModelError) as error:
+            await LocalModel("http://127.0.0.1:9/v1", "m", 2).ask("s", "u", 10)
+        assert error.value.retryable
+
+    async def test_no_message_is_a_bad_answer(self, local_server: str) -> None:
+        _FakeServer.reply = {"choices": []}
+        with pytest.raises(ModelError) as error:
+            await LocalModel(local_server, "m", 5).ask("s", "u", 10)
+        assert error.value.code == "bad_answer"
+
+
+class TestMakeModel:
+    def test_anthropic_first_then_local_then_none(self) -> None:
+        both = Settings(anthropic_api_key="key", local_model_url="http://x/v1")
+        assert make_model(both).name.startswith("anthropic/")  # type: ignore[union-attr]
+        assert make_model(Settings(anthropic_api_key="", local_model_url="http://x/v1")).name.startswith("local/")  # type: ignore[union-attr]
+        assert make_model(Settings(anthropic_api_key="", local_model_url="")) is None
+
+    def test_the_provider_can_be_forced(self) -> None:
+        local = Settings(model_provider="local", anthropic_api_key="key", local_model_url="http://x/v1")
+        assert make_model(local).name.startswith("local/")  # type: ignore[union-attr]
+        assert (
+            make_model(Settings(model_provider="anthropic", anthropic_api_key="", local_model_url="http://x/v1"))
+            is None
+        )
+        with pytest.raises(ValueError, match="MODEL_PROVIDER"):
+            make_model(Settings(model_provider="openai"))
