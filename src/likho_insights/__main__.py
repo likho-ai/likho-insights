@@ -161,7 +161,9 @@ async def serve(
             )
         else:
             log.warning(
-                "no model is configured (ANTHROPIC_API_KEY is empty): transcripts are not analysed, no text leaves"
+                "no model is configured (no ANTHROPIC_API_KEY or LOCAL_MODEL_URL for MODEL_PROVIDER=%s): "
+                "transcripts are not analysed",
+                settings.model_provider or "any",
             )
         tasks.append(
             asyncio.create_task(

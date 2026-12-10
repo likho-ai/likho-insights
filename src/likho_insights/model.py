@@ -3,6 +3,7 @@ OpenAI-compatible server), a fake in tests. Nothing here decides *whether* text 
 the settings (a key, a URL) and the company's yes."""
 
 import asyncio
+import http.client
 import json
 import logging
 import re
@@ -84,8 +85,10 @@ class AnthropicModel:
 
 class LocalModel:
     """A model served on this machine (or this network) through the OpenAI-compatible chat API:
-    Ollama, LM Studio, llama.cpp's server and vLLM all speak it. No text leaves for the cloud
-    unless the URL points there."""
+    Ollama, llama.cpp's server and vLLM speak it. On a CPU an answer takes minutes and nothing comes
+    back until it is done, so MODEL_TIMEOUT_SECONDS must cover the whole answer (900 s locally). Ollama
+    reads at most its context length (OLLAMA_CONTEXT_LENGTH, 16384 here) and silently drops the rest.
+    No text leaves for the cloud unless the URL points there."""
 
     def __init__(self, base_url: str, model: str, timeout_seconds: float, api_key: str = "") -> None:
         self._url = base_url.rstrip("/") + "/chat/completions"
@@ -129,11 +132,13 @@ class LocalModel:
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", "replace")[:300]
             raise ModelError(
-                "model_error", f"The local model answered {error.code}: {detail}", retryable=error.code >= 500
+                "model_error",
+                f"The local model answered {error.code}: {detail}",
+                retryable=error.code >= 500 or error.code == 429,
             ) from error
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as error:
             raise ModelError("model_error", f"The local model could not be reached: {error}", retryable=True) from error
-        except json.JSONDecodeError as error:
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
             raise ModelError("bad_answer", "The local model did not answer with JSON", retryable=False) from error
         if not isinstance(reply, dict):
             raise ModelError("bad_answer", "The local model's answer had no message", retryable=False)

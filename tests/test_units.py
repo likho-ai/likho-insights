@@ -175,7 +175,7 @@ class TestLocalModel:
 
     async def test_a_server_error_is_retryable_a_client_error_is_not(self, local_server: str) -> None:
         model = LocalModel(local_server, "m", 5)
-        for status, retryable in ((503, True), (400, False)):
+        for status, retryable in ((503, True), (429, True), (400, False)):
             _FakeServer.status = status
             with pytest.raises(ModelError) as error:
                 await model.ask("s", "u", 10)

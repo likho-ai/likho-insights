@@ -188,7 +188,7 @@ class Analyser:
 
     @property
     def enabled(self) -> bool:
-        """A model is configured: transcripts are analysed, and their text leaves this process."""
+        """A model is configured: transcripts are analysed, and their text goes to that model."""
         return self._model is not None
 
     @property
@@ -219,7 +219,7 @@ class Analyser:
         if self._model is None:
             raise AnalysisError(
                 "no_model",
-                "No model is configured (ANTHROPIC_API_KEY is empty): nothing is analysed and no text leaves.",
+                "No model is configured (set ANTHROPIC_API_KEY or LOCAL_MODEL_URL): nothing is analysed.",
             )
         try:
             transcript = await self._transcripts.get(transcript_id)

@@ -92,7 +92,7 @@ class Metrics:
         meter.create_observable_gauge(
             "likho_insights_model_enabled",
             callbacks=[lambda options: [otel.Observation(self._enabled)]],
-            description="1 when a model is configured and text may leave",
+            description="1 when a model (Anthropic or local) is configured",
         )
 
     def set_enabled(self, enabled: bool) -> None:
