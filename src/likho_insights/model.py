@@ -46,11 +46,12 @@ class Model(Protocol):
 class AnthropicModel:
     """Claude, through the Anthropic API, asked for a JSON object and nothing else."""
 
-    def __init__(self, api_key: str, model: str, timeout_seconds: float) -> None:
+    def __init__(self, api_key: str, model: str, timeout_seconds: float, max_concurrent: int = 4) -> None:
         from anthropic import AsyncAnthropic
 
         self._client = AsyncAnthropic(api_key=api_key, timeout=timeout_seconds, max_retries=2)
         self._model = model
+        self._slots = asyncio.Semaphore(max(max_concurrent, 1))
 
     @property
     def name(self) -> str:
@@ -60,12 +61,13 @@ class AnthropicModel:
         from anthropic import APIConnectionError, APIStatusError, RateLimitError
 
         try:
-            response = await self._client.messages.create(
-                model=self._model,
-                max_tokens=max_output_tokens,
-                system=system,
-                messages=[{"role": "user", "content": user}],
-            )
+            async with self._slots:
+                response = await self._client.messages.create(
+                    model=self._model,
+                    max_tokens=max_output_tokens,
+                    system=system,
+                    messages=[{"role": "user", "content": user}],
+                )
         except RateLimitError as error:
             raise ModelError("model_error", f"The model is rate limited: {error}", retryable=True) from error
         except APIConnectionError as error:
@@ -88,13 +90,17 @@ class LocalModel:
     Ollama, llama.cpp's server and vLLM speak it. On a CPU an answer takes minutes and nothing comes
     back until it is done, so MODEL_TIMEOUT_SECONDS must cover the whole answer (900 s locally). Ollama
     reads at most its context length (OLLAMA_CONTEXT_LENGTH, 16384 here) and silently drops the rest.
-    No text leaves for the cloud unless the URL points there."""
+    No text leaves for the cloud unless the URL points there. One answer at a time by default: a CPU
+    answering two at once answers both slower, and the second waits here rather than timing out there."""
 
-    def __init__(self, base_url: str, model: str, timeout_seconds: float, api_key: str = "") -> None:
+    def __init__(
+        self, base_url: str, model: str, timeout_seconds: float, api_key: str = "", max_concurrent: int = 1
+    ) -> None:
         self._url = base_url.rstrip("/") + "/chat/completions"
         self._model = model
         self._timeout = timeout_seconds
         self._api_key = api_key
+        self._slots = asyncio.Semaphore(max(max_concurrent, 1))
 
     @property
     def name(self) -> str:
@@ -109,7 +115,8 @@ class LocalModel:
             "response_format": {"type": "json_object"},
             "stream": False,
         }
-        reply = await asyncio.to_thread(self._post, body)
+        async with self._slots:
+            reply = await asyncio.to_thread(self._post, body)
         try:
             text = str(reply["choices"][0]["message"]["content"] or "")
         except (KeyError, IndexError, TypeError) as error:

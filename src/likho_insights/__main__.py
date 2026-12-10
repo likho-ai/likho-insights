@@ -15,11 +15,11 @@ from likho.insights.v1 import insights_pb2, insights_pb2_grpc
 
 from likho_insights import __version__
 from likho_insights.analyser import Analyser, AnalysisError
-from likho_insights.bus import RECORDING_DELETED_SUBJECT, TRANSCRIPTION_COMPLETED_SUBJECT, Bus
+from likho_insights.bus import RECORDING_DELETED_SUBJECT, TRANSCRIPTION_COMPLETED_SUBJECT, Bus, Handler
 from likho_insights.form import load_form
 from likho_insights.grpc_server import InsightsServicer
 from likho_insights.health import start_health_server
-from likho_insights.metrics import MetricsInterceptor, shared
+from likho_insights.metrics import Metrics, MetricsInterceptor, shared
 from likho_insights.model import AnthropicModel, LocalModel, Model
 from likho_insights.settings import Settings
 from likho_insights.store import InsightsStore
@@ -59,13 +59,49 @@ def make_model(settings: Settings) -> Model | None:
     provider = settings.model_provider.strip().lower()
     if provider not in ("", "anthropic", "local"):
         raise ValueError(f"MODEL_PROVIDER is anthropic, local or empty, not {settings.model_provider!r}")
+    limit = settings.model_max_concurrent
     if provider in ("", "anthropic") and settings.anthropic_api_key:
-        return AnthropicModel(settings.anthropic_api_key, settings.anthropic_model, settings.model_timeout_seconds)
+        return AnthropicModel(
+            settings.anthropic_api_key, settings.anthropic_model, settings.model_timeout_seconds, limit or 4
+        )
     if provider in ("", "local") and settings.local_model_url:
         return LocalModel(
-            settings.local_model_url, settings.local_model, settings.model_timeout_seconds, settings.local_model_api_key
+            settings.local_model_url,
+            settings.local_model,
+            settings.model_timeout_seconds,
+            settings.local_model_api_key,
+            limit or 1,
         )
     return None
+
+
+def completed_handler(analyser: Analyser, metrics: Metrics) -> Handler:
+    """What is done with likho.transcription.completed: analyse the transcript. A failure worth a retry
+    goes back to the bus, except on the last delivery, when the failed event goes out first."""
+
+    async def on_completed(event: dict[str, Any], attempt: int, last: bool) -> None:
+        data = event["data"]
+        transcript_id, recording_id = str(data["transcript_id"]), str(data["recording_id"])
+        workspace_id = str(data["workspace_id"])
+        try:
+            await analyser.analyse(transcript_id, workspace_id)
+        except AnalysisError as error:
+            if error.retryable and not last:
+                raise
+            await analyser.report_failure(transcript_id, recording_id, workspace_id, error, attempt=attempt)
+            log.warning("transcript %s not analysed (%s): %s", transcript_id, error.code, error.message)
+            if error.retryable:
+                raise  # the last delivery, reported: the bus terminates the message
+        except Exception as error:
+            if not last:
+                raise
+            # The last delivery: say so on the bus before the message is given up.
+            failure = AnalysisError("internal", str(error) or type(error).__name__)
+            await analyser.report_failure(transcript_id, recording_id, workspace_id, failure, attempt=attempt)
+            raise
+        metrics.events_handled.add(1, {"subject": TRANSCRIPTION_COMPLETED_SUBJECT, "outcome": "ok"})
+
+    return on_completed
 
 
 async def serve(
@@ -125,21 +161,9 @@ async def serve(
 
     tasks: list[asyncio.Task[None]] = []
     if settings.consumers_enabled and bus.connected:
+        on_completed = completed_handler(analyser, metrics)
 
-        async def on_completed(event: dict[str, Any]) -> None:
-            data = event["data"]
-            transcript_id, recording_id = str(data["transcript_id"]), str(data["recording_id"])
-            workspace_id = str(data["workspace_id"])
-            try:
-                await analyser.analyse(transcript_id, workspace_id)
-            except AnalysisError as error:
-                if error.retryable:
-                    raise
-                await analyser.report_failure(transcript_id, recording_id, workspace_id, error, attempt=1)
-                log.warning("transcript %s not analysed (%s): %s", transcript_id, error.code, error.message)
-            metrics.events_handled.add(1, {"subject": TRANSCRIPTION_COMPLETED_SUBJECT, "outcome": "ok"})
-
-        async def on_deleted(event: dict[str, Any]) -> None:
+        async def on_deleted(event: dict[str, Any], attempt: int, last: bool) -> None:
             recording_id = str(event["data"]["recording_id"])
             gone = await store.delete_recording(recording_id)
             if gone:
