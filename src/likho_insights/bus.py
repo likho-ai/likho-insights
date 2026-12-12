@@ -26,8 +26,32 @@ FAILED_SUBJECT = "likho.insights.failed"
 TRANSCRIPTION_COMPLETED_SUBJECT = "likho.transcription.completed"
 RECORDING_DELETED_SUBJECT = "likho.recording.deleted"
 
+# A taken message is redelivered when it is not acked within ACK_WAIT_SECONDS; the consumer keeps
+# it with in-progress acks while it works, so a slow model is not a reason. MAX_DELIVER tries in all.
+ACK_WAIT_SECONDS = 180
+MAX_DELIVER = 5
+
 Event = dict[str, Any]
-Handler = Callable[[Event], Awaitable[None]]
+# handle(event, attempt, last): attempt counts from 1; last is True on the final delivery.
+Handler = Callable[[Event, int, bool], Awaitable[None]]
+
+
+def _delivered(message: Any) -> int:
+    """Which delivery of the message this is (1 for the first), from its JetStream metadata."""
+    try:
+        return max(int(message.metadata.num_delivered), 1)
+    except Exception:
+        return 1
+
+
+async def _keep_in_progress(message: Any, every: float) -> None:
+    """Tells the server, every `every` seconds, that the message is still being worked on."""
+    while True:
+        await asyncio.sleep(every)
+        try:
+            await message.in_progress()
+        except Exception as error:
+            log.warning("could not mark a message as in progress: %s", error)
 
 
 def envelope(event_id: str, event_type: str, subject: str, data: dict[str, Any]) -> Event:
@@ -127,16 +151,23 @@ class Bus:
             log.warning("event bus not connected; %s not published", event["type"])
             return
         await self._js.publish(
-            subject, json.dumps(event, ensure_ascii=False).encode(), headers={"Nats-Msg-Id": event["id"]}, timeout=5
+            subject,
+            json.dumps(event, ensure_ascii=False, allow_nan=False).encode(),  # NaN is not JSON
+            headers={"Nats-Msg-Id": event["id"]},
+            timeout=5,
         )
 
     async def take(self, subject: str, durable: str, start: str, handle: Handler, stop: asyncio.Event) -> None:
-        """Takes every event on the subject with a durable pull consumer, one at a time, until stop."""
+        """Takes every event on the subject with a durable pull consumer, one at a time, until stop.
+
+        The handler is told which delivery this is and whether it is the last one; while it works the
+        message is kept ours (in-progress acks), however long the model takes. A handler that fails on
+        the last delivery has had its chance to report it: the message is terminated, not redelivered."""
         config = ConsumerConfig(
             durable_name=durable,
             ack_policy=AckPolicy.EXPLICIT,
-            ack_wait=180,
-            max_deliver=5,
+            ack_wait=ACK_WAIT_SECONDS,
+            max_deliver=MAX_DELIVER,
             deliver_policy=DeliverPolicy.NEW if start == "new" else DeliverPolicy.ALL,
             filter_subject=subject,
         )
@@ -161,12 +192,25 @@ class Bus:
                     log.error("dropping a message on %s that is not an event: %s", subject, error)
                     await message.term()
                     continue
+                attempt = _delivered(message)
+                last = attempt >= MAX_DELIVER
+                keep_alive = asyncio.create_task(_keep_in_progress(message, ACK_WAIT_SECONDS / 3))
                 try:
-                    await handle(event)
+                    await handle(event, attempt, last)
                 except Exception:
-                    log.exception("event %s on %s not handled; will retry", event.get("id"), subject)
-                    await message.nak(delay=10)
+                    if last:
+                        log.exception(
+                            "event %s on %s not handled on its last delivery; giving up", event.get("id"), subject
+                        )
+                        await message.term()
+                    else:
+                        log.exception("event %s on %s not handled; will retry", event.get("id"), subject)
+                        await message.nak(delay=10)
                     continue
+                finally:
+                    keep_alive.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await keep_alive
                 await message.ack()
 
     async def forget(self, durables: list[str]) -> None:

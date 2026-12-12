@@ -38,10 +38,19 @@ class Settings(BaseSettings):
     transcription_grpc_addr: str = "localhost:5020"
     rpc_timeout_seconds: float = 10.0
 
-    # The model. Without a key no model is configured: nothing is analysed and no text leaves.
+    # The model. "anthropic" needs ANTHROPIC_API_KEY (text goes to Anthropic's API); "local" needs
+    # LOCAL_MODEL_URL (an OpenAI-compatible server such as Ollama's http://localhost:11434/v1).
+    # Empty picks Anthropic when its key is set, else the local model when its URL is set, else none:
+    # without either nothing is analysed.
+    model_provider: str = ""
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-sonnet-5-5"
+    local_model_url: str = ""
+    local_model: str = "qwen2.5:7b-instruct"
+    local_model_api_key: str = ""
     model_timeout_seconds: float = 120.0
+    # How many answers may be asked for at once; 0 picks the provider's: 1 for a local model, 4 for Anthropic.
+    model_max_concurrent: int = 0
     model_max_output_tokens: int = 2000
     # The longest transcript sent, in characters of its Hinglish layer; longer ones are cut with a note.
     max_transcript_chars: int = 24000

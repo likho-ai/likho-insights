@@ -30,6 +30,11 @@ from likho_insights.settings import Settings
 from likho_insights.store import InsightsStore
 from likho_insights.transcripts import Line, Transcript, TranscriptNotFoundError
 
+# The tests read no .env file: what they need they set themselves, so the settings of this
+# machine (.env.development.local: a model key, a local model, the company's form) cannot
+# change them, and no test can reach a real model.
+Settings.model_config["env_file"] = None
+
 LINES = (
     ("namaste, Herbal House se bol raha hoon", "नमस्ते, हर्बल हाउस से बोल रहा हूँ"),
     ("aapne Ashwagandha ke liye call kiya tha", "आपने अश्वगंधा के लिए कॉल किया था"),
@@ -177,7 +182,9 @@ async def platform() -> AsyncIterator[Platform]:
 
     model = FakeModel()
     transcripts = FakeTranscripts()
-    nc = await nats.connect(settings.nats_url)
+    # More than the default 2 s: on Windows "localhost" is tried as ::1 first, which takes 2 s to
+    # be refused (the stack listens on 127.0.0.1 only).
+    nc = await nats.connect(settings.nats_url, connect_timeout=10)
     js = nc.jetstream()
     subscriptions = {}
     for subject in (COMPLETED_SUBJECT, FAILED_SUBJECT):

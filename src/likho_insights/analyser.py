@@ -2,6 +2,7 @@
 document stored, the event published. Nothing is sent anywhere unless a model is configured."""
 
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -17,6 +18,8 @@ log = logging.getLogger(__name__)
 
 SENTIMENTS = ("positive", "neutral", "negative", "mixed")
 ANSWERS = ("yes", "no", "na")
+# How many checks an answer may skip or name wrongly and still be read (as "na"); more is a bad answer.
+MAX_CHECKS_OFF = 2
 
 
 class AnalysisError(Exception):
@@ -89,10 +92,12 @@ def _text(value: Any, limit: int) -> str:
 
 
 def _number(value: Any) -> float | None:
+    """A finite number, or None: NaN and infinity count as no number at all."""
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def _entries(value: Any) -> dict[str, Any]:
@@ -108,6 +113,37 @@ def _entries(value: Any) -> dict[str, Any]:
     return {}
 
 
+def _score(given: Any) -> tuple[float | None, str]:
+    """A scored point's number (None when there is no usable one) and its reason."""
+    if isinstance(given, dict):
+        return _number(given.get("score")), _text(given.get("reason"), 1000)
+    return _number(given), ""
+
+
+def _require_the_form(given_checks: dict[str, Any], given_scores: dict[str, Any], form: Form) -> None:
+    """A partial answer is not an audit: every score must be there, and at most MAX_CHECKS_OFF checks
+    missing or unknown. Otherwise it is a bad answer worth asking again."""
+    form_checks = {c.key for c in form.checks}
+    missing_checks = sorted(form_checks - given_checks.keys())
+    unknown_checks = sorted(given_checks.keys() - form_checks)
+    missing_scores = [p.key for p in form.scores if _score(given_scores.get(p.key))[0] is None]
+    unknown_scores = sorted(given_scores.keys() - {p.key for p in form.scores})
+    if missing_scores or len(missing_checks) + len(unknown_checks) > MAX_CHECKS_OFF:
+        log.warning(
+            "the model's answer does not match the form: checks missing %s, unknown %s; scores missing %s, unknown %s",
+            missing_checks,
+            unknown_checks,
+            missing_scores,
+            unknown_scores,
+        )
+        raise ModelError(
+            "bad_answer",
+            f"The model's answer does not match the form (checks missing {missing_checks}, unknown "
+            f"{unknown_checks}; scores missing {missing_scores})",
+            retryable=True,
+        )
+
+
 def interpret(data: dict[str, Any], form: Form) -> dict[str, Any]:
     """The model's JSON, read against the form: every check and score present, values within bounds."""
     summary = _text(data.get("summary"), 4000)
@@ -120,6 +156,8 @@ def interpret(data: dict[str, Any], form: Form) -> dict[str, Any]:
     products = [_text(p, 200) for p in products_raw if _text(p, 200)] if isinstance(products_raw, list) else []
 
     given_checks = _entries(data.get("checks"))
+    given_scores = _entries(data.get("scores"))
+    _require_the_form(given_checks, given_scores, form)
     checks = []
     for check in form.checks:
         given = given_checks.get(check.key)
@@ -133,19 +171,12 @@ def interpret(data: dict[str, Any], form: Form) -> dict[str, Any]:
             answer = "na"
         checks.append({"key": check.key, "label": check.label, "answer": answer, "evidence": evidence})
 
-    given_scores = _entries(data.get("scores"))
     scores = []
     total = 0.0
     for point in form.scores:
-        given = given_scores.get(point.key)
-        score, reason = None, ""
-        if isinstance(given, dict):
-            score = _number(given.get("score"))
-            reason = _text(given.get("reason"), 1000)
-        else:
-            score = _number(given)
-        if score is None:
-            score, reason = 0.0, reason or "The model gave no score."
+        score, reason = _score(given_scores.get(point.key))
+        if score is None:  # _require_the_form has seen to it
+            raise ModelError("bad_answer", f"The model gave no score for {point.key}", retryable=True)
         score = min(max(score, 0.0), point.max)
         total += score
         scores.append({"key": point.key, "label": point.label, "score": score, "max": point.max, "reason": reason})
@@ -188,7 +219,7 @@ class Analyser:
 
     @property
     def enabled(self) -> bool:
-        """A model is configured: transcripts are analysed, and their text leaves this process."""
+        """A model is configured: transcripts are analysed, and their text goes to that model."""
         return self._model is not None
 
     @property
@@ -219,7 +250,7 @@ class Analyser:
         if self._model is None:
             raise AnalysisError(
                 "no_model",
-                "No model is configured (ANTHROPIC_API_KEY is empty): nothing is analysed and no text leaves.",
+                "No model is configured (set ANTHROPIC_API_KEY or LOCAL_MODEL_URL): nothing is analysed.",
             )
         try:
             transcript = await self._transcripts.get(transcript_id)

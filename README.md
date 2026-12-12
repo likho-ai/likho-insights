@@ -79,6 +79,7 @@ ConfigMaps and Secrets.
 | `ANTHROPIC_API_KEY` | empty | The model's key. Empty: nothing is analysed and no text leaves |
 | `ANTHROPIC_MODEL` | `claude-sonnet-5-5` | Which Claude answers |
 | `MODEL_TIMEOUT_SECONDS` | `120` | How long one answer may take (two retries inside the client) |
+| `MODEL_MAX_CONCURRENT` | `0` | How many answers may be asked for at once; `0` is 1 for a local model, 4 for Anthropic |
 | `MODEL_MAX_OUTPUT_TOKENS` | `2000` | The longest answer accepted |
 | `MAX_TRANSCRIPT_CHARS` | `24000` | The longest transcript sent; longer ones are cut with a note |
 | `REPORT_LANGUAGE` | `English` | The language the summary and the reasons are written in |
@@ -104,7 +105,8 @@ ConfigMaps and Secrets.
 Keys are `snake_case` and unique; at most 40 of each. The model answers every check with
 `yes`, `no` or `na` (the call gave no way to tell) and the line it rests on, and every scored
 point with a number from 0 to its `max` and a reason. The answer is read strictly against the
-form: a check the model skipped is `na`, a score it skipped is 0 with a note, a score above
+form: up to two checks skipped or misnamed are read as `na`; more than that, or any score
+skipped (or not a finite number), is a `bad_answer` and the model is asked again. A score above
 the maximum is clamped. The insights carry `form_version`, so a change of the form is visible
 on every result made before and after it.
 
@@ -117,7 +119,9 @@ on every result made before and after it.
   the sentiment, the score and the token counts, not the text); `likho.insights.failed.v1`
   when a transcript taken from the bus could not be analysed and will not be retried
   (`transcript_not_found`, `empty_transcript`, `bad_answer`). A model that is down or rate
-  limited is retried by the bus (five deliveries, ten seconds apart). A deleted recording
+  limited, or an answer that skipped part of the form, is retried by the bus (five deliveries,
+  ten seconds apart; the message is kept in progress while the model works); after the fifth
+  the failed event goes out too. A deleted recording
   (`likho.recording.deleted`) loses its insights.
 * **Errors over gRPC.** `NOT_FOUND` (no transcript, or no insights yet), `FAILED_PRECONDITION`
   (no model configured; an empty transcript), `UNAVAILABLE` (the model or likho-transcription
