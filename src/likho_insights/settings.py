@@ -41,14 +41,25 @@ class Settings(BaseSettings):
     # The model. "anthropic" needs ANTHROPIC_API_KEY (text goes to Anthropic's API); "local" needs
     # LOCAL_MODEL_URL (an OpenAI-compatible server such as Ollama's http://localhost:11434/v1).
     # Empty picks Anthropic when its key is set, else the local model when its URL is set, else none:
-    # without either nothing is analysed.
+    # without either nothing is analysed. "openai" must be asked for by name.
     model_provider: str = ""
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-sonnet-5-5"
     local_model_url: str = ""
     local_model: str = "qwen2.5:7b-instruct"
     local_model_api_key: str = ""
+    # "openai" is used only when MODEL_PROVIDER=openai (text goes to OpenAI's API); the key belongs in
+    # .env.<env>.local, never in a committed file.
+    openai_api_key: str = ""
+    openai_model: str = "gpt-4o-mini"
+    openai_base_url: str = "https://api.openai.com/v1"
     model_timeout_seconds: float = 120.0
+    # The admin app picks the model for the workspace (setting insights.model); it is read from likho-api
+    # with this API key for every call (a few seconds old at most). Without a key the choice is not read
+    # and MODEL_PROVIDER decides. The key belongs in .env.<env>.local.
+    likho_api_url: str = "http://localhost:4000"
+    likho_api_key: str = ""
+    model_choice_ttl_seconds: float = 10.0
     # How many answers may be asked for at once; 0 picks the provider's: 1 for a local model, 4 for Anthropic.
     model_max_concurrent: int = 0
     model_max_output_tokens: int = 2000

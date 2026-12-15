@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from likho_insights.bus import COMPLETED_SUBJECT, FAILED_SUBJECT, Bus, completed_event, failed_event
+from likho_insights.choice import ModelChoice
 from likho_insights.form import Form
 from likho_insights.metrics import Metrics
 from likho_insights.model import Model, ModelError
@@ -51,7 +52,11 @@ def build_prompt(form: Form, transcript: Transcript, report_language: str, max_c
     system = (
         "You read the transcript of one phone call between a call-centre agent and a customer. The call is in "
         "Hindi or Urdu, written in Hinglish (Roman letters, as people type in chat); some words are English. "
-        "The automatic transcription has errors; read for meaning, not spelling.\n\n"
+        "The automatic transcription has errors; read for meaning, not spelling. The lines carry no speaker names: "
+        "work out from what is said who is the agent (speaks for the company: greets, introduces the "
+        "company, asks the questions, makes an offer) and who is the customer (the person "
+        "called or calling for help). A name said aloud may belong to either person, so do not assume the "
+        "first name heard is the customer.\n\n"
         f"Answer with one JSON object and nothing else, with these keys:\n"
         f'- "summary": 2 to 4 sentences in {report_language}: who called about what, what was said, how it ended.\n'
         f'- "intent": what the customer wanted, in a few words in {report_language}.\n'
@@ -206,6 +211,7 @@ class Analyser:
         report_language: str,
         max_transcript_chars: int,
         max_output_tokens: int,
+        choice: ModelChoice | None = None,
     ) -> None:
         self._store = store
         self._transcripts = transcripts
@@ -216,11 +222,12 @@ class Analyser:
         self._report_language = report_language
         self._max_chars = max_transcript_chars
         self._max_output_tokens = max_output_tokens
+        self._choice = choice
 
     @property
     def enabled(self) -> bool:
         """A model is configured: transcripts are analysed, and their text goes to that model."""
-        return self._model is not None
+        return self._model is not None or (self._choice is not None and bool(self._choice.names))
 
     @property
     def model_name(self) -> str:
@@ -247,10 +254,17 @@ class Analyser:
             raise
 
     async def _analyse(self, transcript_id: str, workspace_id: str) -> Document:
-        if self._model is None:
+        model = self._model
+        if self._choice is not None:
+            try:
+                model = await self._choice.pick(self._model)
+            except ModelError as error:
+                raise AnalysisError(error.code, error.message, retryable=error.retryable) from error
+        if model is None:
             raise AnalysisError(
                 "no_model",
-                "No model is configured (set ANTHROPIC_API_KEY or LOCAL_MODEL_URL): nothing is analysed.",
+                "No model is configured (set ANTHROPIC_API_KEY, LOCAL_MODEL_URL or OPENAI_API_KEY): "
+                "nothing is analysed.",
             )
         try:
             transcript = await self._transcripts.get(transcript_id)
@@ -264,7 +278,7 @@ class Analyser:
         prompt = build_prompt(self._form, transcript, self._report_language, self._max_chars)
         started = time.perf_counter()
         try:
-            answer = await self._model.ask(prompt.system, prompt.user, self._max_output_tokens)
+            answer = await model.ask(prompt.system, prompt.user, self._max_output_tokens)
             read = interpret(answer.data, self._form)
         except ModelError as error:
             raise AnalysisError(error.code, error.message, retryable=error.retryable) from error
@@ -282,7 +296,7 @@ class Analyser:
                 "workspace_id": workspace_id,
                 "transcript_version": transcript.version,
                 **read,
-                "model": self._model.name,
+                "model": model.name,
                 "input_tokens": answer.input_tokens,
                 "output_tokens": answer.output_tokens,
                 "form_version": self._form.version,
@@ -293,7 +307,7 @@ class Analyser:
         await self._bus.publish(COMPLETED_SUBJECT, completed_event(document))
         log.info(
             "insights made",
-            extra={"transcript": transcript.id, "recording": transcript.recording_id, "model": self._model.name},
+            extra={"transcript": transcript.id, "recording": transcript.recording_id, "model": model.name},
         )
         return document
 

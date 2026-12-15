@@ -16,6 +16,7 @@ from likho.insights.v1 import insights_pb2, insights_pb2_grpc
 from likho_insights import __version__
 from likho_insights.analyser import Analyser, AnalysisError
 from likho_insights.bus import RECORDING_DELETED_SUBJECT, TRANSCRIPTION_COMPLETED_SUBJECT, Bus, Handler
+from likho_insights.choice import ModelChoice, fetch_from_api
 from likho_insights.form import load_form
 from likho_insights.grpc_server import InsightsServicer
 from likho_insights.health import start_health_server
@@ -57,9 +58,21 @@ def configure_logging(level: str) -> None:
 def make_model(settings: Settings) -> Model | None:
     """The configured model, or None: without a key or a local URL nothing is analysed."""
     provider = settings.model_provider.strip().lower()
-    if provider not in ("", "anthropic", "local"):
-        raise ValueError(f"MODEL_PROVIDER is anthropic, local or empty, not {settings.model_provider!r}")
+    if provider not in ("", "anthropic", "local", "openai"):
+        raise ValueError(f"MODEL_PROVIDER is anthropic, local, openai or empty, not {settings.model_provider!r}")
     limit = settings.model_max_concurrent
+    # OpenAI is never picked by itself: text leaves this machine only when MODEL_PROVIDER=openai says so.
+    if provider == "openai":
+        if not settings.openai_api_key:
+            return None
+        return LocalModel(
+            settings.openai_base_url,
+            settings.openai_model,
+            settings.model_timeout_seconds,
+            settings.openai_api_key,
+            limit or 4,
+            label="openai",
+        )
     if provider in ("", "anthropic") and settings.anthropic_api_key:
         return AnthropicModel(
             settings.anthropic_api_key, settings.anthropic_model, settings.model_timeout_seconds, limit or 4
@@ -73,6 +86,38 @@ def make_model(settings: Settings) -> Model | None:
             limit or 1,
         )
     return None
+
+
+OPENAI_CHOICES = ("gpt-4o", "gpt-4o-mini")
+
+
+def make_models(settings: Settings) -> dict[str, Model]:
+    """Every model this service is set up for, by the name the admin app's choice uses."""
+    limit = settings.model_max_concurrent
+    models: dict[str, Model] = {}
+    if settings.local_model_url:
+        models["local"] = LocalModel(
+            settings.local_model_url,
+            settings.local_model,
+            settings.model_timeout_seconds,
+            settings.local_model_api_key,
+            limit or 1,
+        )
+    if settings.anthropic_api_key:
+        models["anthropic"] = AnthropicModel(
+            settings.anthropic_api_key, settings.anthropic_model, settings.model_timeout_seconds, limit or 4
+        )
+    if settings.openai_api_key:
+        for name in OPENAI_CHOICES:
+            models[f"openai:{name}"] = LocalModel(
+                settings.openai_base_url,
+                name,
+                settings.model_timeout_seconds,
+                settings.openai_api_key,
+                limit or 4,
+                label="openai",
+            )
+    return models
 
 
 def completed_handler(analyser: Analyser, metrics: Metrics) -> Handler:
@@ -121,8 +166,15 @@ async def serve(
         gateway = TranscriptionGateway(settings.transcription_grpc_addr, settings.rpc_timeout_seconds)
         transcripts = gateway
     model = model if model is not None else make_model(settings)
+    choice: ModelChoice | None = None
+    if settings.likho_api_key:
+        choice = ModelChoice(
+            make_models(settings),
+            fetch_from_api(settings.likho_api_url, settings.likho_api_key, settings.rpc_timeout_seconds),
+            settings.model_choice_ttl_seconds,
+        )
     metrics = shared(__version__, settings.otel_exporter_otlp_endpoint)
-    metrics.set_enabled(model is not None)
+    metrics.set_enabled(model is not None or (choice is not None and bool(choice.names)))
 
     bus = Bus(settings.nats_url)
     try:
@@ -141,6 +193,7 @@ async def serve(
         report_language=settings.report_language,
         max_transcript_chars=settings.max_transcript_chars,
         max_output_tokens=settings.model_max_output_tokens,
+        choice=choice,
     )
 
     server = grpc.aio.server(

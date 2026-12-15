@@ -94,17 +94,25 @@ class LocalModel:
     answering two at once answers both slower, and the second waits here rather than timing out there."""
 
     def __init__(
-        self, base_url: str, model: str, timeout_seconds: float, api_key: str = "", max_concurrent: int = 1
+        self,
+        base_url: str,
+        model: str,
+        timeout_seconds: float,
+        api_key: str = "",
+        max_concurrent: int = 1,
+        label: str = "local",
     ) -> None:
         self._url = base_url.rstrip("/") + "/chat/completions"
         self._model = model
         self._timeout = timeout_seconds
         self._api_key = api_key
+        self._label = label
         self._slots = asyncio.Semaphore(max(max_concurrent, 1))
 
     @property
     def name(self) -> str:
-        return f"local/{self._model}"
+        # "openai/<model>" when the text goes to OpenAI, so a report never calls a cloud model "local".
+        return f"{self._label}/{self._model}"
 
     async def ask(self, system: str, user: str, max_output_tokens: int) -> Answer:
         body = {
