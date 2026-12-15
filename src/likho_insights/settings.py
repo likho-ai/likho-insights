@@ -54,6 +54,12 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-4o-mini"
     openai_base_url: str = "https://api.openai.com/v1"
     model_timeout_seconds: float = 120.0
+    # The admin app picks the model for the workspace (setting insights.model); it is read from likho-api
+    # with this API key for every call (a few seconds old at most). Without a key the choice is not read
+    # and MODEL_PROVIDER decides. The key belongs in .env.<env>.local.
+    likho_api_url: str = "http://localhost:4000"
+    likho_api_key: str = ""
+    model_choice_ttl_seconds: float = 10.0
     # How many answers may be asked for at once; 0 picks the provider's: 1 for a local model, 4 for Anthropic.
     model_max_concurrent: int = 0
     model_max_output_tokens: int = 2000

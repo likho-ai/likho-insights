@@ -15,8 +15,9 @@ import pytest
 from likho_insights.__main__ import completed_handler, make_model
 from likho_insights.analyser import AnalysisError, build_prompt, interpret
 from likho_insights.bus import MAX_DELIVER, Bus, Handler
+from likho_insights.choice import ModelChoice
 from likho_insights.form import Form, load_form
-from likho_insights.model import LocalModel, ModelError, parse_json
+from likho_insights.model import FakeModel, LocalModel, Model, ModelError, parse_json
 from likho_insights.settings import Settings
 from tests.conftest import GOOD_ANSWER, make_transcript
 
@@ -419,3 +420,50 @@ class TestMakeModel:
         chosen = make_model(Settings(model_provider="openai", **keyed))
         assert chosen is not None and chosen.name == "openai/gpt-4o-mini"
         assert make_model(Settings(model_provider="openai", openai_api_key="")) is None
+
+
+class TestModelChoice:
+    """The admin app's choice of model, read from likho-api for every call."""
+
+    @staticmethod
+    def _choice(value: str | Exception, ttl: float = 60.0) -> tuple["ModelChoice", list[int]]:
+        calls: list[int] = []
+
+        def fetch() -> str:
+            calls.append(1)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        models: dict[str, Model] = {
+            "local": FakeModel(model="local/x"),
+            "openai:gpt-4o": FakeModel(model="openai/gpt-4o"),
+        }
+        return ModelChoice(models, fetch, ttl), calls
+
+    async def test_no_choice_keeps_the_default(self) -> None:
+        choice, _ = self._choice("")
+        default = FakeModel(model="default/one")
+        assert await choice.pick(default) is default
+
+    async def test_a_choice_picks_that_model(self) -> None:
+        choice, _ = self._choice("openai:gpt-4o")
+        picked = await choice.pick(FakeModel(model="default/one"))
+        assert picked is not None and picked.name == "openai/gpt-4o"
+
+    async def test_a_model_the_service_is_not_set_up_for_is_an_error_not_a_swap(self) -> None:
+        choice, _ = self._choice("anthropic")
+        with pytest.raises(ModelError) as error:
+            await choice.pick(FakeModel(model="default/one"))
+        assert error.value.code == "no_model" and "anthropic" in error.value.message
+
+    async def test_the_choice_is_read_once_per_ttl(self) -> None:
+        choice, calls = self._choice("local")
+        for _ in range(3):
+            await choice.pick(None)
+        assert len(calls) == 1
+
+    async def test_when_likho_api_is_down_the_default_is_used_until_a_choice_was_read(self) -> None:
+        choice, _ = self._choice(ConnectionError("down"))
+        default = FakeModel(model="default/one")
+        assert await choice.pick(default) is default
