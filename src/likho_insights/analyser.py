@@ -52,7 +52,11 @@ def build_prompt(form: Form, transcript: Transcript, report_language: str, max_c
     system = (
         "You read the transcript of one phone call between a call-centre agent and a customer. The call is in "
         "Hindi or Urdu, written in Hinglish (Roman letters, as people type in chat); some words are English. "
-        "The automatic transcription has errors; read for meaning, not spelling.\n\n"
+        "The automatic transcription has errors; read for meaning, not spelling. The lines carry no speaker names: "
+        "work out from what is said who is the agent (speaks for the company: greets, introduces the "
+        "company, asks the questions, makes an offer) and who is the customer (the person "
+        "called or calling for help). A name said aloud may belong to either person, so do not assume the "
+        "first name heard is the customer.\n\n"
         f"Answer with one JSON object and nothing else, with these keys:\n"
         f'- "summary": 2 to 4 sentences in {report_language}: who called about what, what was said, how it ended.\n'
         f'- "intent": what the customer wanted, in a few words in {report_language}.\n'
