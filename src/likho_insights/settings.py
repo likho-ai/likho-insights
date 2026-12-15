@@ -41,13 +41,18 @@ class Settings(BaseSettings):
     # The model. "anthropic" needs ANTHROPIC_API_KEY (text goes to Anthropic's API); "local" needs
     # LOCAL_MODEL_URL (an OpenAI-compatible server such as Ollama's http://localhost:11434/v1).
     # Empty picks Anthropic when its key is set, else the local model when its URL is set, else none:
-    # without either nothing is analysed.
+    # without either nothing is analysed. "openai" must be asked for by name.
     model_provider: str = ""
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-sonnet-5-5"
     local_model_url: str = ""
     local_model: str = "qwen2.5:7b-instruct"
     local_model_api_key: str = ""
+    # "openai" is used only when MODEL_PROVIDER=openai (text goes to OpenAI's API); the key belongs in
+    # .env.<env>.local, never in a committed file.
+    openai_api_key: str = ""
+    openai_model: str = "gpt-4o-mini"
+    openai_base_url: str = "https://api.openai.com/v1"
     model_timeout_seconds: float = 120.0
     # How many answers may be asked for at once; 0 picks the provider's: 1 for a local model, 4 for Anthropic.
     model_max_concurrent: int = 0

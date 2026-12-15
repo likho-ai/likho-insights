@@ -410,4 +410,12 @@ class TestMakeModel:
             is None
         )
         with pytest.raises(ValueError, match="MODEL_PROVIDER"):
-            make_model(Settings(model_provider="openai"))
+            make_model(Settings(model_provider="gemini"))
+
+    def test_openai_only_when_asked_for_by_name(self) -> None:
+        keyed = {"openai_api_key": "k", "anthropic_api_key": "", "local_model_url": "http://x/v1"}
+        # A key alone never sends text there: the local model is still the one chosen.
+        assert make_model(Settings(**keyed)).name.startswith("local/")  # type: ignore[union-attr]
+        chosen = make_model(Settings(model_provider="openai", **keyed))
+        assert chosen is not None and chosen.name == "openai/gpt-4o-mini"
+        assert make_model(Settings(model_provider="openai", openai_api_key="")) is None

@@ -57,9 +57,21 @@ def configure_logging(level: str) -> None:
 def make_model(settings: Settings) -> Model | None:
     """The configured model, or None: without a key or a local URL nothing is analysed."""
     provider = settings.model_provider.strip().lower()
-    if provider not in ("", "anthropic", "local"):
-        raise ValueError(f"MODEL_PROVIDER is anthropic, local or empty, not {settings.model_provider!r}")
+    if provider not in ("", "anthropic", "local", "openai"):
+        raise ValueError(f"MODEL_PROVIDER is anthropic, local, openai or empty, not {settings.model_provider!r}")
     limit = settings.model_max_concurrent
+    # OpenAI is never picked by itself: text leaves this machine only when MODEL_PROVIDER=openai says so.
+    if provider == "openai":
+        if not settings.openai_api_key:
+            return None
+        return LocalModel(
+            settings.openai_base_url,
+            settings.openai_model,
+            settings.model_timeout_seconds,
+            settings.openai_api_key,
+            limit or 4,
+            label="openai",
+        )
     if provider in ("", "anthropic") and settings.anthropic_api_key:
         return AnthropicModel(
             settings.anthropic_api_key, settings.anthropic_model, settings.model_timeout_seconds, limit or 4
